@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="theme-color" content="#14272e">
+  <title>SpareBridge — Industrial stock network</title>
+  <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+  <div class="shell" id="appShell">
+    <aside class="sidebar" id="sidebar">
+      <a class="brand" href="#dashboard" aria-label="SpareBridge dashboard">
+        <span class="brandmark"><i></i><b></b></span>
+        <span>spare<span class="brand-accent">bridge</span><small>INDUSTRIAL NETWORK</small></span>
+      </a>
+      <div class="workspace"><span class="workspace-icon" id="orgInitial">A</span><div><strong id="sidebarOrg">Factory A</strong><small>Demo workspace</small></div><span class="status-dot"></span></div>
+      <div class="nav-label">WORKSPACE</div>
+      <nav id="nav">
+        <a href="#dashboard" data-page="dashboard"><span class="nav-icon" data-icon="dashboard"></span>Overview</a>
+        <a href="#search" data-page="search"><span class="nav-icon" data-icon="search"></span>PartDNA <small>Part search</small></a>
+        <a href="#inventory" data-page="inventory"><span class="nav-icon" data-icon="inventory"></span>GhostStock <small>Inventory</small></a>
+        <a href="#blindmatch" data-page="blindmatch"><span class="nav-icon" data-icon="shield"></span>BlindMatch<span class="nav-count" id="navInbox" hidden>0</span></a>
+        <a href="#transactions" data-page="transactions"><span class="nav-icon" data-icon="transfer"></span>SpareShare</a>
+        <a href="#surplus" data-page="surplus"><span class="nav-icon" data-icon="layers"></span>DeadStock Exchange</a>
+      </nav>
+      <div class="nav-label second">ORGANISATION</div>
+      <nav><a href="#audit" data-page="audit"><span class="nav-icon" data-icon="activity"></span>Audit log</a><a href="#guide" data-page="guide"><span class="nav-icon" data-icon="help"></span>Demo guide</a></nav>
+      <div class="sidebar-bottom">
+        <div class="network-indicator"><span class="pulse"></span><div><b>Demo network online</b><small>4 fictional participants</small></div></div>
+        <div class="sidebar-footer">JUNCTION 2027 <span>•</span> PROTOTYPE</div>
+      </div>
+    </aside>
+    <main class="main">
+      <header class="topbar">
+        <div class="topbar-left"><button id="menuBtn" class="icon-button mobile" aria-label="Toggle menu"><span data-icon="menu"></span></button><span class="crumb">Workspace</span><span class="slash">/</span><strong id="crumbPage">Overview</strong></div>
+        <div class="topbar-right"><button class="btn small account-button" id="accountBtn" title="Account and integrations"><span class="account-symbol" aria-hidden="true">●</span><span id="accountLabel">Account</span></button><span class="demo-pill"><i></i> Simulation mode</span><button id="guideBtn" class="icon-button guide-btn" aria-label="Demo guide" title="Demo guide"><span data-icon="help"></span></button><div class="org-picker"><span class="avatar" id="avatarInitial">A</span><div><label for="orgSwitch">Switch organisation</label><select id="orgSwitch" aria-label="Switch demo organisation"></select></div></div></div>
+      </header>
+      <section class="content" id="view" tabindex="-1"><div class="loading">Loading workspace…</div></section>
+      <footer class="main-footer"><span>SpareBridge <span class="muted">/</span> Junction 2027</span><span>Fictional data · No real transactions or compatibility certification</span></footer>
+    </main>
+  </div>
+  <section class="signin-screen" id="signinScreen" hidden>
+    <div class="signin-card">
+      <div class="signin-brand"><span class="brandmark"><i></i><b></b></span><strong>spare<span>bridge</span></strong></div>
+      <h1>Welcome to SpareBridge</h1>
+      <p>Sign in to your industrial sourcing workspace.</p>
+      <div id="emailSignin" hidden>
+        <form id="emailAuthForm" class="email-auth-form">
+          <div class="field"><label for="loginEmail">Email address</label><input id="loginEmail" name="email" type="email" autocomplete="email" placeholder="you@example.com" required maxlength="254"></div>
+          <div class="field" id="loginPasswordField"><label for="loginPassword">SpareBridge password</label><input id="loginPassword" name="password" type="password" autocomplete="current-password" placeholder="Your SpareBridge password" required maxlength="4096"></div>
+          <p class="subtle" id="passwordHint" hidden>Create a new password for SpareBridge, not your Gmail or college password.</p>
+          <button type="submit" class="btn primary" id="emailSubmit">Sign in with email</button>
+          <p id="emailMessage" class="auth-message" role="status" aria-live="polite" hidden></p>
+        </form>
+        <div class="auth-links" id="emailAuthLinks">
+          <button type="button" class="auth-link" id="emailCreate">Create account</button>
+          <button type="button" class="auth-link" id="emailReset">Forgot password?</button>
+          <button type="button" class="auth-link" id="emailResend">Resend verification</button>
+        </div>
+        <button type="button" class="auth-link" id="emailBack" hidden>Back to sign in</button>
+      </div>
+      <div class="auth-divider" id="signinDivider" hidden><span>or</span></div>
+      <button type="button" class="btn google-button" id="signinFirebaseGoogle" hidden><span class="google-g">G</span> <span id="firebaseGoogleLabel">Continue with Google</span></button>
+      <p class="subtle" id="firebaseGoogleHint" hidden>Use your Google account. No separate SpareBridge password required.</p>
+      <a class="btn google-button" id="signinGoogle" href="/api/auth/google/start"><span class="google-g">G</span> Continue with Google</a>
+      <p class="subtle" id="signinInfo">To enable Google sign-in, run python setup_firebase.py in the project folder.</p>
+      <button class="btn secondary" id="signinDemo" hidden>Explore fictional demo</button>
+    </div>
+  </section>
+  <div class="toast-stack" id="toasts" aria-live="polite"></div>
+  <dialog id="modal"><div class="modal-panel"><div class="modal-head"><div><h2 id="modalTitle"></h2><p id="modalSubtitle"></p></div><button class="icon-button" id="modalClose" aria-label="Close dialog">×</button></div><div id="modalBody"></div></div></dialog>
+  <script src="/static/app.js"></script>
+</body>
+</html>

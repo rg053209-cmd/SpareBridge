@@ -1,0 +1,5 @@
+part number,description,qty,reserved,unavailable,condition,location,status,last movement,target,manufacturer
+BRG 6205 2RS,Deep groove ball bearing,8,3,1,New,B-02,Available,2025-11-12,6,Sample catalogue
+6205-ZZ,Shielded bearing,12,2,0,New,B-05,Available,2025-01-06,4,Sample catalogue
+6206-2RS,Bearing,4,0,1,New,B-08,Available,2026-07-20,4,Sample catalogue
+6204 2RS,Bearing,,0,0,Unknown,B-04,Unknown,2026-07-10,5,Sample catalogue
