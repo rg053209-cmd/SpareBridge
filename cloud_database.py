@@ -115,7 +115,8 @@ def _statement(sql, params=()):
 
 class TursoConnection:
     def __init__(self, url, token, http=None):
-        self.base = _base_url(url)
+        self.origin = _base_url(url)
+        self.base = self.origin
         self.token = token
         if http is None:
             try:
@@ -127,13 +128,13 @@ class TursoConnection:
         self.baton = None
         self.in_transaction = False
 
-    def _pipeline(self, requests_, close=False):
+    def _pipeline(self, requests_, close=False, require_baton=None):
+        if require_baton is None:
+            require_baton = self.in_transaction and not close
         ops = list(requests_)
         if close:
             ops.append({"type": "close"})
-        data = {"requests": ops}
-        if self.baton:
-            data["baton"] = self.baton
+        data = {"requests": ops, "baton": self.baton}
         try:
             response = self.http.post(self.base + "/v2/pipeline",
                 headers={"Authorization": "Bearer " + self.token,
@@ -148,13 +149,13 @@ class TursoConnection:
                 raise CloudDatabaseError("Cloud database request failed (HTTP %s)." % status,"TURSO_HTTP_ERROR")
             obj = response.json()
             self.baton = obj.get("baton")
-            if obj.get("base_url"):
+            if self.baton and obj.get("base_url"):
                 self.base = _base_url(obj["base_url"])
+            elif not self.baton:
+                self.base = self.origin
             results = obj["results"]
             if len(results) != len(ops):
                 raise CloudDatabaseError("Incomplete cloud database response.","TURSO_PROTOCOL_ERROR")
-            if not close and not self.baton:
-                raise CloudDatabaseError("Cloud database connection expired. Retry and check the database region.","TURSO_CONNECTION_EXPIRED")
             # Do not commit a pipeline containing a failed statement.
             for result in results:
                 if result.get("type") != "ok":
@@ -162,6 +163,8 @@ class TursoConnection:
                     safe_code = "".join(x for x in code if x.isalnum() or x == "_")[:80]
                     LOG.warning("Turso SQL error: %s", safe_code or "UNKNOWN")
                     raise CloudDatabaseError("Turso SQL operation failed. Check Vercel runtime logs for the SQL error code.","TURSO_SQL_ERROR")
+            if require_baton and not self.baton:
+                raise CloudDatabaseError("Turso closed an active transaction. Retry the request.","TURSO_CONNECTION_EXPIRED")
             return [Cursor(r["response"]["result"]) for r in results if r["response"]["type"] == "execute"]
         except CloudDatabaseError:
             raise
@@ -172,7 +175,7 @@ class TursoConnection:
     def execute(self, sql, params=()):
         first = sql.lstrip().split(None, 1)[0].upper().rstrip(";")
         if first == "BEGIN":
-            result = self._pipeline([_statement(sql, params)])[0]
+            result = self._pipeline([_statement(sql, params)], require_baton=True)[0]
             self.in_transaction = True
             return result
         if first in ("INSERT", "UPDATE", "DELETE", "REPLACE") and not self.in_transaction:
@@ -211,13 +214,13 @@ class TursoConnection:
 
     def commit(self):
         if self.in_transaction:
-            self._pipeline([_statement("COMMIT")])
+            self._pipeline([_statement("COMMIT")], require_baton=False)
             self.in_transaction = False
 
     def rollback(self):
         if self.in_transaction and self.baton:
             try:
-                self._pipeline([_statement("ROLLBACK")])
+                self._pipeline([_statement("ROLLBACK")], require_baton=False)
             except CloudDatabaseError:
                 # On a lost connection the remote transaction times out; don't
                 # attempt to replay writes or hide the original API error.
