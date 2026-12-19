@@ -1,3 +1,77 @@
+"""SpareBridge: local, fictional-data hackathon prototype."""
+import csv, io, json, os, re, secrets, sqlite3
+from datetime import datetime, timezone, timedelta
+from pathlib import Path
+from contextlib import contextmanager
+from typing import Optional
+from urllib.parse import urlparse
+from fastapi import FastAPI, HTTPException, Header, Depends, UploadFile, File, Request, Response
+from fastapi.responses import FileResponse, RedirectResponse, JSONResponse
+from fastapi.exceptions import RequestValidationError
+from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi.staticfiles import StaticFiles
+from openpyxl import load_workbook
+from pydantic import BaseModel, Field, SecretStr
+import auth_config as config
+import gemini_match as gemini
+import firebase_auth as firebase
+from demo_data import EXTRA_PARTS, extra_inventory
+from cloud_database import cloud_config, TursoConnection, CloudDatabaseError
+
+ROOT = Path(__file__).resolve().parent
+DB = Path(os.environ.get("SPAREBRIDGE_DB", str(ROOT / "data" / "sparebridge.db")))
+CLOUD = cloud_config()
+if not CLOUD:
+    DB.parent.mkdir(parents=True, exist_ok=True)
+app = FastAPI(title="SpareBridge", version="4.0.0")
+app.mount("/static", StaticFiles(directory=ROOT/"static"), name="static")
+
+@app.middleware("http")
+async def prevent_api_caching(request, call_next):
+    response=await call_next(request)
+    if request.url.path.startswith("/api/"):
+        response.headers["Cache-Control"]="private, no-store"
+    return response
+
+
+@app.exception_handler(CloudDatabaseError)
+async def cloud_database_error(request, exc):
+    return JSONResponse({"detail":"Shared database unavailable. Check Vercel database configuration and retry."},status_code=503)
+
+
+@app.exception_handler(RequestValidationError)
+async def safe_validation_error(request, exc):
+    # The default validation response can echo invalid inputs. Never echo
+    # submitted email-password form values, including malformed JSON.
+    if request.url.path.startswith("/api/auth/firebase/"):
+        return JSONResponse({"detail":"Invalid email authentication request."},status_code=422)
+    return await request_validation_exception_handler(request,exc)
+
+
+ORGS = [
+ ("A","Factory A","Maintenance & procurement","Pune • Chakan"),
+ ("B","Factory B","Manufacturing & stores","Pune • Bhosari"),
+ ("C","Dealer C","Industrial parts distributor","Pune • Pimpri"),
+ ("D","Repair Shop D","Equipment repair specialist","Pune • Talegaon"),
+]
+PARTS = [
+ {"id":"6205-2RS","name":"Deep groove ball bearing","maker":"Sample bearing catalogue","bore":25,"od":52,"width":15,"seal":"Rubber seals (2RS)","load":"14.0 kN","speed":"12,000 rpm"},
+ {"id":"6205-ZZ","name":"Deep groove ball bearing","maker":"Sample bearing catalogue","bore":25,"od":52,"width":15,"seal":"Metal shields (ZZ)","load":"14.0 kN","speed":"14,000 rpm"},
+ {"id":"6205","name":"Open deep groove ball bearing","maker":"Sample bearing catalogue","bore":25,"od":52,"width":15,"seal":"Open","load":"14.0 kN","speed":"15,000 rpm"},
+ {"id":"6206-2RS","name":"Deep groove ball bearing","maker":"Sample bearing catalogue","bore":30,"od":62,"width":16,"seal":"Rubber seals (2RS)","load":"19.5 kN","speed":"10,000 rpm"},
+ {"id":"6204-2RS","name":"Deep groove ball bearing","maker":"Sample bearing catalogue","bore":20,"od":47,"width":14,"seal":"Rubber seals (2RS)","load":"12.8 kN","speed":"14,000 rpm"},
+ {"id":"6305-2RS","name":"Deep groove ball bearing","maker":"Sample bearing catalogue","bore":25,"od":62,"width":17,"seal":"Rubber seals (2RS)","load":"22.5 kN","speed":"10,000 rpm"},
+]
+PARTS.extend(EXTRA_PARTS)
+CAT = {p["id"]:p for p in PARTS}
+MODES = ["Buy","Borrow","Exchange"]
+CONDITIONS = ["New","Used","Reconditioned","Unknown"]
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS organisations(id TEXT PRIMARY KEY,name TEXT,role TEXT,region TEXT);
+CREATE TABLE IF NOT EXISTS sessions(token TEXT PRIMARY KEY,org TEXT,expires TEXT,provider TEXT DEFAULT 'demo',subject TEXT DEFAULT '',email TEXT DEFAULT '',display_name TEXT DEFAULT '');
+CREATE TABLE IF NOT EXISTS oauth_attempts(state TEXT PRIMARY KEY,nonce TEXT,verifier TEXT,expires TEXT);
+CREATE TABLE IF NOT EXISTS app_meta(key TEXT PRIMARY KEY,value TEXT);
+CREATE TABLE IF NOT EXISTS inventory(id INTEGER PRIMARY KEY AUTOINCREMENT,org TEXT,part TEXT,description TEXT,maker TEXT,qty INTEGER,reserved INTEGER,unavailable INTEGER,condition TEXT,location TEXT,status TEXT,source TEXT,raw TEXT,last_movement TEXT,target INTEGER,blind INTEGER DEFAULT 0,updated TEXT);
 CREATE TABLE IF NOT EXISTS offers(id INTEGER PRIMARY KEY AUTOINCREMENT,inventory_id INTEGER,qty INTEGER,mode TEXT,expiry TEXT,active INTEGER DEFAULT 1);
 CREATE TABLE IF NOT EXISTS requirements(id INTEGER PRIMARY KEY AUTOINCREMENT,org TEXT,part TEXT,qty INTEGER,needed TEXT,condition TEXT,area TEXT,notes TEXT,created TEXT,status TEXT DEFAULT 'Open');
 CREATE TABLE IF NOT EXISTS invitations(id INTEGER PRIMARY KEY AUTOINCREMENT,requirement_id INTEGER,owner TEXT,inventory_id INTEGER,status TEXT DEFAULT 'Pending',qty INTEGER DEFAULT 0,reveal INTEGER DEFAULT 0,note TEXT DEFAULT '',updated TEXT);
@@ -829,3 +903,4 @@ def close_requirement(id:int,b:CloseRequirement,org=Depends(auth)):
 
 @app.get("/api/extended-sample.csv")
 def extended_sample_csv(): return FileResponse(ROOT/"data"/"extended_inventory.csv",filename="extended_inventory.csv",media_type="text/csv")
+
