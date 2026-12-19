@@ -16,28 +16,35 @@ LOG = logging.getLogger(__name__)
 
 class CloudDatabaseError(RuntimeError):
     """Database failures are deliberately sanitized (no SQL, tokens or PII)."""
+    def __init__(self, message, code="DATABASE_OPERATION_FAILED"):
+        super().__init__(message)
+        self.code = code
 
 
 def cloud_config():
     url = os.getenv("TURSO_DATABASE_URL", "").strip()
     token = os.getenv("TURSO_AUTH_TOKEN", "").strip()
     if bool(url) != bool(token):
-        raise CloudDatabaseError("Set both TURSO_DATABASE_URL and TURSO_AUTH_TOKEN.")
+        raise CloudDatabaseError("Set both TURSO_DATABASE_URL and TURSO_AUTH_TOKEN.","MISSING_TURSO_SETTINGS")
     if url:
         return url, token
     if os.getenv("VERCEL") == "1":
-        raise CloudDatabaseError("Vercel requires shared storage. Configure the two Turso variables.")
+        raise CloudDatabaseError("Vercel requires shared storage. Configure TURSO_DATABASE_URL and TURSO_AUTH_TOKEN for Production.","MISSING_TURSO_SETTINGS")
     return None
 
 
 def _base_url(value):
     url = value.replace("libsql://", "https://", 1) if value.startswith("libsql://") else value
     url = url.replace("turso://", "https://", 1) if url.startswith("turso://") else url
-    p = urlsplit(url)
-    if (p.scheme != "https" or not p.hostname or not p.hostname.endswith(".turso.io")
-            or p.username or p.password or p.port not in (None, 443)
-            or p.path not in ("", "/") or p.query or p.fragment):
-        raise CloudDatabaseError("Expected a secure Turso database URL ending in .turso.io.")
+    try:
+        p = urlsplit(url)
+        valid = (p.scheme == "https" and p.hostname and p.hostname.endswith(".turso.io")
+                 and not p.username and not p.password and p.port in (None, 443)
+                 and p.path in ("", "/") and not p.query and not p.fragment)
+    except (ValueError, TypeError):
+        valid = False
+    if not valid:
+        raise CloudDatabaseError("Expected a secure Turso database URL ending in .turso.io.","INVALID_TURSO_URL")
     return "https://" + p.hostname
 
 
@@ -111,7 +118,10 @@ class TursoConnection:
         self.base = _base_url(url)
         self.token = token
         if http is None:
-            import requests
+            try:
+                import requests
+            except ImportError:
+                raise CloudDatabaseError("Python requests is missing. Check requirements.txt and redeploy.","MISSING_PYTHON_DEPENDENCY") from None
             http = requests.Session()
         self.http = http
         self.baton = None
@@ -130,29 +140,34 @@ class TursoConnection:
                          "Content-Type": "application/json"},
                 json=data, timeout=(6, 20), allow_redirects=False)
             if response.status_code != 200:
-                raise CloudDatabaseError("Cloud database request failed (HTTP %s)." % response.status_code)
+                status = response.status_code
+                if status in (401,403):
+                    raise CloudDatabaseError("Turso rejected the credentials. Reconnect the database or rotate its token.","TURSO_AUTH_FAILED")
+                if status == 404:
+                    raise CloudDatabaseError("Turso could not find the database endpoint. Verify its URL.","TURSO_ENDPOINT_NOT_FOUND")
+                raise CloudDatabaseError("Cloud database request failed (HTTP %s)." % status,"TURSO_HTTP_ERROR")
             obj = response.json()
             self.baton = obj.get("baton")
             if obj.get("base_url"):
                 self.base = _base_url(obj["base_url"])
             results = obj["results"]
             if len(results) != len(ops):
-                raise CloudDatabaseError("Incomplete cloud database response.")
+                raise CloudDatabaseError("Incomplete cloud database response.","TURSO_PROTOCOL_ERROR")
             if not close and not self.baton:
-                raise CloudDatabaseError("Cloud database connection expired.")
+                raise CloudDatabaseError("Cloud database connection expired. Retry and check the database region.","TURSO_CONNECTION_EXPIRED")
             # Do not commit a pipeline containing a failed statement.
             for result in results:
                 if result.get("type") != "ok":
                     code = str(result.get("error", {}).get("code", "UNKNOWN"))
                     safe_code = "".join(x for x in code if x.isalnum() or x == "_")[:80]
                     LOG.warning("Turso SQL error: %s", safe_code or "UNKNOWN")
-                    raise CloudDatabaseError("Cloud database operation failed; retry if safe.")
+                    raise CloudDatabaseError("Turso SQL operation failed. Check Vercel runtime logs for the SQL error code.","TURSO_SQL_ERROR")
             return [Cursor(r["response"]["result"]) for r in results if r["response"]["type"] == "execute"]
         except CloudDatabaseError:
             raise
         except Exception:
             # No exception chaining: HTTP exceptions can include request details.
-            raise CloudDatabaseError("Could not communicate with the cloud database.") from None
+            raise CloudDatabaseError("Could not communicate with the cloud database. Check the endpoint and connectivity.","TURSO_NETWORK_ERROR") from None
 
     def execute(self, sql, params=()):
         first = sql.lstrip().split(None, 1)[0].upper().rstrip(";")
@@ -221,4 +236,5 @@ class TursoConnection:
         finally:
             self.http.close()
             self.baton = None
+
 

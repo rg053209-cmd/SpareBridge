@@ -1,5 +1,5 @@
 """SpareBridge: local, fictional-data hackathon prototype."""
-import csv, io, json, os, re, secrets, sqlite3
+import csv, io, json, os, re, secrets, sqlite3, logging, threading
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
 from contextlib import contextmanager
@@ -20,9 +20,17 @@ from cloud_database import cloud_config, TursoConnection, CloudDatabaseError
 
 ROOT = Path(__file__).resolve().parent
 DB = Path(os.environ.get("SPAREBRIDGE_DB", str(ROOT / "data" / "sparebridge.db")))
-CLOUD = cloud_config()
-if not CLOUD:
-    DB.parent.mkdir(parents=True, exist_ok=True)
+# Do not let missing cloud settings make Vercel unable to import this module.
+# Fail closed, rather than writing sessions to a temporary SQLite file.
+CLOUD_CONFIG_ERROR = None
+try:
+    CLOUD = cloud_config()
+except CloudDatabaseError as exc:
+    CLOUD = None
+    CLOUD_CONFIG_ERROR = exc
+DB_READY_LOCK = threading.RLock()
+DB_READY_KEY = None
+LOG = logging.getLogger(__name__)
 app = FastAPI(title="SpareBridge", version="4.0.0")
 app.mount("/static", StaticFiles(directory=ROOT/"static"), name="static")
 
@@ -36,7 +44,8 @@ async def prevent_api_caching(request, call_next):
 
 @app.exception_handler(CloudDatabaseError)
 async def cloud_database_error(request, exc):
-    return JSONResponse({"detail":"Shared database unavailable. Check Vercel database configuration and retry."},status_code=503)
+    LOG.warning("SpareBridge database unavailable: %s", exc.code)
+    return JSONResponse({"detail":"Shared database unavailable. Check /api/health and retry.","code":exc.code},status_code=503)
 
 
 @app.exception_handler(RequestValidationError)
@@ -83,10 +92,13 @@ def now(): return datetime.now(timezone.utc).isoformat(timespec="seconds")
 def future(days=7): return (datetime.now(timezone.utc)+timedelta(days=days)).isoformat(timespec="seconds")
 def days_ago(days): return (datetime.now(timezone.utc)-timedelta(days=days)).date().isoformat()
 @contextmanager
-def db():
+def _db_connection():
+    if CLOUD_CONFIG_ERROR is not None:
+        raise CloudDatabaseError(str(CLOUD_CONFIG_ERROR),CLOUD_CONFIG_ERROR.code)
     if CLOUD:
         c=TursoConnection(*CLOUD)
     else:
+        DB.parent.mkdir(parents=True, exist_ok=True)
         c=sqlite3.connect(DB,timeout=15)
         c.row_factory=sqlite3.Row
         c.execute("PRAGMA foreign_keys=ON")
@@ -97,6 +109,13 @@ def db():
         c.rollback()
         raise
     finally: c.close()
+
+@contextmanager
+def db():
+    ensure_database_ready()
+    with _db_connection() as c:
+        yield c
+
 def rows(c, sql, args=()): return [dict(r) for r in c.execute(sql,args).fetchall()]
 def one(c,sql,args=()):
     r=c.execute(sql,args).fetchone()
@@ -171,8 +190,8 @@ def expand_demo(c):
             event(c,owner,"Transaction status changed",f"TX-{tid:03}",state)
     c.execute("INSERT INTO app_meta(key,value) VALUES('expanded_demo_v2','1')")
 
-def cloud_seed(c):
-    # Generate fictional starter data locally; batch it into shared storage.
+def cloud_seed_statements():
+    """Prepare fictional seed data before taking a remote write lock."""
     staging=sqlite3.connect(":memory:")
     staging.row_factory=sqlite3.Row
     try:
@@ -180,26 +199,42 @@ def cloud_seed(c):
         seed(staging)
         expand_demo(staging)
         staging.commit()
-        statements=[(line,()) for line in staging.iterdump()
-                    if line.startswith("INSERT INTO ") and '"sqlite_sequence"' not in line.split(" VALUES",1)[0]]
-        c.batch(statements)
+        statements=[]
+        # Only fixed internal table names. Group rows to reduce network round trips.
+        for table in ("organisations","inventory","offers","requirements","invitations",
+                      "transactions","events","timeline","app_meta"):
+            records=staging.execute(f"SELECT * FROM {table}").fetchall()
+            if not records:
+                continue
+            fields=len(records[0])
+            item="("+",".join("?" for _ in range(fields))+")"
+            for i in range(0,len(records),40):
+                group=records[i:i+40]
+                sql=f"INSERT INTO {table} VALUES "+",".join([item]*len(group))
+                params=tuple(value for row in group for value in row)
+                statements.append((sql,params))
+        return statements
     finally:
         staging.close()
 
+def cloud_seed(c):
+    c.batch(cloud_seed_statements())
+
 def init():
-    with db() as c:
+    with _db_connection() as c:
         if CLOUD:
-            # Serialize the one-time initialization of a new cloud database.
             present=one(c,"SELECT name FROM sqlite_master WHERE type='table' AND name='app_meta'")
             if present and one(c,"SELECT value FROM app_meta WHERE key='expanded_demo_v2'"):
                 return
+            # Stage before BEGIN: Turso's network transaction window is short.
+            statements=cloud_seed_statements()
             c.execute("BEGIN IMMEDIATE")
             c.executescript(SCHEMA)
             if one(c,"SELECT value FROM app_meta WHERE key='expanded_demo_v2'"):
                 return
             if one(c,"SELECT id FROM organisations LIMIT 1"):
-                raise CloudDatabaseError("Use a new empty Turso database for this demo migration.")
-            cloud_seed(c)
+                raise CloudDatabaseError("Existing database has no SpareBridge seed marker. Use a new empty Turso database or restore from backup.","DATABASE_NOT_EMPTY")
+            c.batch(statements)
         else:
             c.executescript(SCHEMA)
             columns={r["name"] for r in c.execute("PRAGMA table_info(sessions)")}
@@ -207,7 +242,35 @@ def init():
                 if k not in columns: c.execute(f"ALTER TABLE sessions ADD COLUMN {k} {definition}")
             if not one(c,"SELECT id FROM organisations LIMIT 1"): seed(c)
             expand_demo(c)
-init()
+
+def ensure_database_ready():
+    """Lazy, retryable initialization. No network access at module import."""
+    global DB_READY_KEY
+    if CLOUD_CONFIG_ERROR is not None:
+        raise CloudDatabaseError(str(CLOUD_CONFIG_ERROR),CLOUD_CONFIG_ERROR.code)
+    key=("cloud",CLOUD[0]) if CLOUD else ("local",str(DB))
+    if DB_READY_KEY==key:
+        return
+    with DB_READY_LOCK:
+        if DB_READY_KEY!=key:
+            init()
+            DB_READY_KEY=key
+
+@app.get("/api/health", include_in_schema=False)
+def database_health():
+    """A public, credential-free readiness probe, not a data or identity endpoint."""
+    try:
+        # Check the real connection even if this worker has initialized it already.
+        with db() as c:
+            c.execute("SELECT 1").fetchone()
+        return {"status":"ok","database":"turso" if CLOUD else "sqlite"}
+    except CloudDatabaseError as exc:
+        LOG.warning("SpareBridge health check failed: %s",exc.code)
+        return JSONResponse({"status":"unavailable","code":exc.code,"detail":str(exc)},status_code=503)
+    except sqlite3.Error:
+        LOG.warning("SpareBridge local database check failed")
+        return JSONResponse({"status":"unavailable","code":"LOCAL_DATABASE_ERROR","detail":"Could not initialize local storage."},status_code=503)
+
 def free(i):
     return max(0,i["qty"]-i["reserved"]-i["unavailable"]) if i["status"]=="Available" else 0
 def permitted_google_orgs(email):
@@ -903,4 +966,5 @@ def close_requirement(id:int,b:CloseRequirement,org=Depends(auth)):
 
 @app.get("/api/extended-sample.csv")
 def extended_sample_csv(): return FileResponse(ROOT/"data"/"extended_inventory.csv",filename="extended_inventory.csv",media_type="text/csv")
+
 
