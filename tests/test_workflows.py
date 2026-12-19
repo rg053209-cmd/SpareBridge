@@ -10,6 +10,10 @@ from pathlib import Path
 
 TEMP = tempfile.TemporaryDirectory()
 os.environ["SPAREBRIDGE_DB"] = str(Path(TEMP.name)/"test.db")
+# Never let tests (which deliberately reset demo data) connect to real cloud storage.
+os.environ["TURSO_DATABASE_URL"] = ""
+os.environ["TURSO_AUTH_TOKEN"] = ""
+os.environ["VERCEL"] = "0"
 from fastapi.testclient import TestClient
 from openpyxl import Workbook
 import main
@@ -386,3 +390,4 @@ class Workflows(unittest.TestCase):
             self.assertNotIn("fake-key",req.data.decode())
             self.assertEqual(req.full_url,"https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash:generateContent")
 if __name__=="__main__": unittest.main()
+

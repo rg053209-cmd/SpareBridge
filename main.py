@@ -1,62 +1,3 @@
-"""SpareBridge: local, fictional-data hackathon prototype."""
-import csv, io, json, os, re, secrets, sqlite3
-from datetime import datetime, timezone, timedelta
-from pathlib import Path
-from contextlib import contextmanager
-from typing import Optional
-from urllib.parse import urlparse
-from fastapi import FastAPI, HTTPException, Header, Depends, UploadFile, File, Request, Response
-from fastapi.responses import FileResponse, RedirectResponse, JSONResponse
-from fastapi.exceptions import RequestValidationError
-from fastapi.exception_handlers import request_validation_exception_handler
-from fastapi.staticfiles import StaticFiles
-from openpyxl import load_workbook
-from pydantic import BaseModel, Field, SecretStr
-import auth_config as config
-import gemini_match as gemini
-import firebase_auth as firebase
-from demo_data import EXTRA_PARTS, extra_inventory
-
-ROOT = Path(__file__).resolve().parent
-DB = Path(os.environ.get("SPAREBRIDGE_DB", str(ROOT / "data" / "sparebridge.db")))
-DB.parent.mkdir(parents=True, exist_ok=True)
-app = FastAPI(title="SpareBridge", version="4.0.0")
-app.mount("/static", StaticFiles(directory=ROOT/"static"), name="static")
-
-
-@app.exception_handler(RequestValidationError)
-async def safe_validation_error(request, exc):
-    # The default validation response can echo invalid inputs. Never echo
-    # submitted email-password form values, including malformed JSON.
-    if request.url.path.startswith("/api/auth/firebase/"):
-        return JSONResponse({"detail":"Invalid email authentication request."},status_code=422)
-    return await request_validation_exception_handler(request,exc)
-
-
-ORGS = [
- ("A","Factory A","Maintenance & procurement","Pune • Chakan"),
- ("B","Factory B","Manufacturing & stores","Pune • Bhosari"),
- ("C","Dealer C","Industrial parts distributor","Pune • Pimpri"),
- ("D","Repair Shop D","Equipment repair specialist","Pune • Talegaon"),
-]
-PARTS = [
- {"id":"6205-2RS","name":"Deep groove ball bearing","maker":"Sample bearing catalogue","bore":25,"od":52,"width":15,"seal":"Rubber seals (2RS)","load":"14.0 kN","speed":"12,000 rpm"},
- {"id":"6205-ZZ","name":"Deep groove ball bearing","maker":"Sample bearing catalogue","bore":25,"od":52,"width":15,"seal":"Metal shields (ZZ)","load":"14.0 kN","speed":"14,000 rpm"},
- {"id":"6205","name":"Open deep groove ball bearing","maker":"Sample bearing catalogue","bore":25,"od":52,"width":15,"seal":"Open","load":"14.0 kN","speed":"15,000 rpm"},
- {"id":"6206-2RS","name":"Deep groove ball bearing","maker":"Sample bearing catalogue","bore":30,"od":62,"width":16,"seal":"Rubber seals (2RS)","load":"19.5 kN","speed":"10,000 rpm"},
- {"id":"6204-2RS","name":"Deep groove ball bearing","maker":"Sample bearing catalogue","bore":20,"od":47,"width":14,"seal":"Rubber seals (2RS)","load":"12.8 kN","speed":"14,000 rpm"},
- {"id":"6305-2RS","name":"Deep groove ball bearing","maker":"Sample bearing catalogue","bore":25,"od":62,"width":17,"seal":"Rubber seals (2RS)","load":"22.5 kN","speed":"10,000 rpm"},
-]
-PARTS.extend(EXTRA_PARTS)
-CAT = {p["id"]:p for p in PARTS}
-MODES = ["Buy","Borrow","Exchange"]
-CONDITIONS = ["New","Used","Reconditioned","Unknown"]
-SCHEMA = """
-CREATE TABLE IF NOT EXISTS organisations(id TEXT PRIMARY KEY,name TEXT,role TEXT,region TEXT);
-CREATE TABLE IF NOT EXISTS sessions(token TEXT PRIMARY KEY,org TEXT,expires TEXT,provider TEXT DEFAULT 'demo',subject TEXT DEFAULT '',email TEXT DEFAULT '',display_name TEXT DEFAULT '');
-CREATE TABLE IF NOT EXISTS oauth_attempts(state TEXT PRIMARY KEY,nonce TEXT,verifier TEXT,expires TEXT);
-CREATE TABLE IF NOT EXISTS app_meta(key TEXT PRIMARY KEY,value TEXT);
-CREATE TABLE IF NOT EXISTS inventory(id INTEGER PRIMARY KEY AUTOINCREMENT,org TEXT,part TEXT,description TEXT,maker TEXT,qty INTEGER,reserved INTEGER,unavailable INTEGER,condition TEXT,location TEXT,status TEXT,source TEXT,raw TEXT,last_movement TEXT,target INTEGER,blind INTEGER DEFAULT 0,updated TEXT);
 CREATE TABLE IF NOT EXISTS offers(id INTEGER PRIMARY KEY AUTOINCREMENT,inventory_id INTEGER,qty INTEGER,mode TEXT,expiry TEXT,active INTEGER DEFAULT 1);
 CREATE TABLE IF NOT EXISTS requirements(id INTEGER PRIMARY KEY AUTOINCREMENT,org TEXT,part TEXT,qty INTEGER,needed TEXT,condition TEXT,area TEXT,notes TEXT,created TEXT,status TEXT DEFAULT 'Open');
 CREATE TABLE IF NOT EXISTS invitations(id INTEGER PRIMARY KEY AUTOINCREMENT,requirement_id INTEGER,owner TEXT,inventory_id INTEGER,status TEXT DEFAULT 'Pending',qty INTEGER DEFAULT 0,reveal INTEGER DEFAULT 0,note TEXT DEFAULT '',updated TEXT);
@@ -69,9 +10,12 @@ def future(days=7): return (datetime.now(timezone.utc)+timedelta(days=days)).iso
 def days_ago(days): return (datetime.now(timezone.utc)-timedelta(days=days)).date().isoformat()
 @contextmanager
 def db():
-    c=sqlite3.connect(DB,timeout=15)
-    c.row_factory=sqlite3.Row
-    c.execute("PRAGMA foreign_keys=ON")
+    if CLOUD:
+        c=TursoConnection(*CLOUD)
+    else:
+        c=sqlite3.connect(DB,timeout=15)
+        c.row_factory=sqlite3.Row
+        c.execute("PRAGMA foreign_keys=ON")
     try:
         yield c
         c.commit()
@@ -153,14 +97,42 @@ def expand_demo(c):
             event(c,owner,"Transaction status changed",f"TX-{tid:03}",state)
     c.execute("INSERT INTO app_meta(key,value) VALUES('expanded_demo_v2','1')")
 
+def cloud_seed(c):
+    # Generate fictional starter data locally; batch it into shared storage.
+    staging=sqlite3.connect(":memory:")
+    staging.row_factory=sqlite3.Row
+    try:
+        staging.executescript(SCHEMA)
+        seed(staging)
+        expand_demo(staging)
+        staging.commit()
+        statements=[(line,()) for line in staging.iterdump()
+                    if line.startswith("INSERT INTO ") and '"sqlite_sequence"' not in line.split(" VALUES",1)[0]]
+        c.batch(statements)
+    finally:
+        staging.close()
+
 def init():
     with db() as c:
-        c.executescript(SCHEMA)
-        columns={r["name"] for r in c.execute("PRAGMA table_info(sessions)")}
-        for k,definition in (("provider","TEXT DEFAULT 'demo'"),("subject","TEXT DEFAULT ''"),("email","TEXT DEFAULT ''"),("display_name","TEXT DEFAULT ''")):
-            if k not in columns: c.execute(f"ALTER TABLE sessions ADD COLUMN {k} {definition}")
-        if not one(c,"SELECT id FROM organisations LIMIT 1"): seed(c)
-        expand_demo(c)
+        if CLOUD:
+            # Serialize the one-time initialization of a new cloud database.
+            present=one(c,"SELECT name FROM sqlite_master WHERE type='table' AND name='app_meta'")
+            if present and one(c,"SELECT value FROM app_meta WHERE key='expanded_demo_v2'"):
+                return
+            c.execute("BEGIN IMMEDIATE")
+            c.executescript(SCHEMA)
+            if one(c,"SELECT value FROM app_meta WHERE key='expanded_demo_v2'"):
+                return
+            if one(c,"SELECT id FROM organisations LIMIT 1"):
+                raise CloudDatabaseError("Use a new empty Turso database for this demo migration.")
+            cloud_seed(c)
+        else:
+            c.executescript(SCHEMA)
+            columns={r["name"] for r in c.execute("PRAGMA table_info(sessions)")}
+            for k,definition in (("provider","TEXT DEFAULT 'demo'"),("subject","TEXT DEFAULT ''"),("email","TEXT DEFAULT ''"),("display_name","TEXT DEFAULT ''")):
+                if k not in columns: c.execute(f"ALTER TABLE sessions ADD COLUMN {k} {definition}")
+            if not one(c,"SELECT id FROM organisations LIMIT 1"): seed(c)
+            expand_demo(c)
 init()
 def free(i):
     return max(0,i["qty"]-i["reserved"]-i["unavailable"]) if i["status"]=="Available" else 0
@@ -435,7 +407,7 @@ def create_firebase_session(identity,request,response,provider):
         token=create_session(c,org,provider,identity["sub"],identity["email"],identity["name"],expires)
         event(c,org,"Google sign-in" if provider=="firebase_google" else "Email sign-in","Workspace","Verified Firebase identity")
     response.set_cookie("sparebridge_session",token,max_age=3600,httponly=True,
-                        samesite="lax",secure=request.url.scheme=="https",path="/")
+                        samesite="lax",secure=bool(os.getenv("VERCEL")=="1" or request.url.scheme=="https"),path="/")
     return {"ok":True}
 
 
@@ -624,8 +596,13 @@ class Batch(BaseModel): rows:list[InventoryInput]=Field(min_length=1,max_length=
 def import_commit(b:Batch,org=Depends(auth)):
     clean=[validated_record(r) for r in b.rows]
     with db() as c:
-        for (p,d),r in zip(clean,b.rows):
-            inventory_add(c,org,p,d,r.maker,r.qty,r.reserved,r.unavailable,r.condition,r.location,r.status,r.source,r.raw,r.last_movement or days_ago(0),r.target,r.blind)
+        if CLOUD:
+            statement="""INSERT INTO inventory(org,part,description,maker,qty,reserved,unavailable,condition,location,status,source,raw,last_movement,target,blind,updated)
+                         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"""
+            c.executemany(statement,[(org,p,d,r.maker,r.qty,r.reserved,r.unavailable,r.condition,r.location,r.status,r.source,r.raw,r.last_movement or days_ago(0),r.target,int(r.blind),now()) for (p,d),r in zip(clean,b.rows)])
+        else:
+            for (p,d),r in zip(clean,b.rows):
+                inventory_add(c,org,p,d,r.maker,r.qty,r.reserved,r.unavailable,r.condition,r.location,r.status,r.source,r.raw,r.last_movement or days_ago(0),r.target,r.blind)
         event(c,org,"Inventory imported","GhostStock",f"{len(clean)} reviewed records")
     return {"imported":len(clean)}
 
@@ -824,10 +801,14 @@ def dashboard(org=Depends(auth)):
 def reset(response:Response,org=Depends(auth)):
     if not config.demo_enabled(): fail(403,"Reset is only available in demo mode.")
     with db() as c:
-        for t in ("timeline","events","transactions","invitations","requirements","offers","inventory","organisations","sessions","oauth_attempts","app_meta"): c.execute(f"DELETE FROM {t}")
-        c.execute("DELETE FROM sqlite_sequence")
-        seed(c)
-        expand_demo(c)
+        tables=("timeline","events","transactions","invitations","requirements","offers","inventory","organisations","sessions","oauth_attempts","app_meta","sqlite_sequence")
+        if CLOUD:
+            c.batch([(f"DELETE FROM {t}",()) for t in tables])
+            cloud_seed(c)
+        else:
+            for t in tables: c.execute(f"DELETE FROM {t}")
+            seed(c)
+            expand_demo(c)
     response.delete_cookie("sparebridge_session",path="/")
     return {"ok":True}
 
